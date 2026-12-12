@@ -191,12 +191,21 @@ class ShoppingCard extends HTMLElement {
     this._frequency = {};
     this._fetchRequestId = 0;
     this._loadError = null;
+    this._unsubscribeItems = null;
+    this._itemSubscriptionEntity = null;
+    this._itemSubscriptionConnection = null;
+    this._itemSubscriptionPending = false;
+    this._itemSubscriptionActive = false;
+    this._itemSubscriptionFailedEntity = null;
+    this._itemSubscriptionFailedConnection = null;
+    this._itemSubscriptionGeneration = 0;
   }
 
   setConfig(config) {
     if (!config || !config.entity) {
       throw new Error("Please define a todo entity (shopping list).");
     }
+    const previousEntity = this._config?.entity;
     this._config = {
       title: "Shopping List",
       currency: "€",
@@ -215,33 +224,53 @@ class ShoppingCard extends HTMLElement {
       nav_button_path: "",
       ...config,
     };
+    if (previousEntity && previousEntity !== this._config.entity) {
+      this._stopItemSubscription();
+      this._itemSubscriptionFailedEntity = null;
+      this._itemSubscriptionFailedConnection = null;
+      this._items = [];
+      this._loaded = false;
+      this._loadError = null;
+    }
     this._loadPrefs();
     this._loadLearned();
     this._loadPriceHistory();
     this._loadFrequency();
     this._render();
-    if (this._hass) this._fetchItems();
+    if (this._hass) {
+      if (this.isConnected) this._ensureItemSubscription();
+      if (!this._hasActiveItemSubscription()) this._fetchItems();
+    }
   }
 
   set hass(hass) {
     const prevStateObj = this._hass ? this._hass.states[this._config?.entity] : undefined;
     const firstRun = !this._hass;
+    const previousConnection = this._hass?.connection;
     this._hass = hass;
     if (!this._config) return;
 
     const stateObj = hass.states[this._config.entity];
     if (!stateObj) {
+      this._stopItemSubscription();
+      this._itemSubscriptionFailedEntity = null;
+      this._itemSubscriptionFailedConnection = null;
       this._loaded = true;
       this._items = [];
       this._render();
       return;
     }
 
-    if (
+    if (this.isConnected) this._ensureItemSubscription();
+    const stateChanged =
       firstRun ||
       !prevStateObj ||
       prevStateObj.last_changed !== stateObj.last_changed ||
-      prevStateObj.last_updated !== stateObj.last_updated
+      prevStateObj.last_updated !== stateObj.last_updated;
+    const connectionChanged = previousConnection !== hass.connection;
+    if (
+      (stateChanged || connectionChanged) &&
+      !this._hasActiveItemSubscription()
     ) {
       this._fetchItems();
     }
@@ -269,6 +298,123 @@ class ShoppingCard extends HTMLElement {
       this._bindListeners();
       this._listenersBound = true;
     }
+    if (this._hass && this._config) {
+      this._ensureItemSubscription();
+      if (!this._hasActiveItemSubscription()) this._fetchItems();
+    }
+  }
+
+  disconnectedCallback() {
+    this._stopItemSubscription();
+  }
+
+  _hasActiveItemSubscription() {
+    return (
+      this._itemSubscriptionActive &&
+      this._itemSubscriptionEntity === this._config?.entity &&
+      this._itemSubscriptionConnection === this._hass?.connection
+    );
+  }
+
+  _stopItemSubscription() {
+    // A stopped subscription may be retried if the card is reattached or the
+    // connection changes, even when its previous subscribe attempt failed.
+    this._itemSubscriptionFailedEntity = null;
+    this._itemSubscriptionFailedConnection = null;
+    this._itemSubscriptionGeneration += 1;
+    this._fetchRequestId += 1;
+    this._itemSubscriptionPending = false;
+    this._itemSubscriptionActive = false;
+    this._itemSubscriptionEntity = null;
+    this._itemSubscriptionConnection = null;
+    const unsubscribe = this._unsubscribeItems;
+    this._unsubscribeItems = null;
+    if (typeof unsubscribe === "function") {
+      try {
+        unsubscribe();
+      } catch (e) {
+        console.warn("shopping-card: failed to unsubscribe from todo items", e);
+      }
+    }
+  }
+
+  _ensureItemSubscription() {
+    const entity = this._config?.entity;
+    const connection = this._hass?.connection;
+    if (!this.isConnected || !entity || typeof connection?.subscribeMessage !== "function") return;
+    if (
+      this._itemSubscriptionEntity === entity &&
+      this._itemSubscriptionConnection === connection &&
+      (this._itemSubscriptionPending || this._itemSubscriptionActive)
+    ) {
+      return;
+    }
+    if (
+      this._itemSubscriptionFailedEntity === entity &&
+      this._itemSubscriptionFailedConnection === connection
+    ) {
+      return;
+    }
+
+    this._stopItemSubscription();
+    const generation = this._itemSubscriptionGeneration;
+    this._itemSubscriptionEntity = entity;
+    this._itemSubscriptionConnection = connection;
+    this._itemSubscriptionPending = true;
+
+    const receiveItems = (message) => {
+      if (
+        generation !== this._itemSubscriptionGeneration ||
+        !this.isConnected ||
+        this._config?.entity !== entity ||
+        this._hass?.connection !== connection
+      ) {
+        return;
+      }
+      this._fetchRequestId += 1;
+      this._items = Array.isArray(message?.items) ? message.items : [];
+      this._loaded = true;
+      this._loadError = null;
+      this._render();
+    };
+
+    let subscription;
+    try {
+      subscription = connection.subscribeMessage(receiveItems, {
+        type: "todo/item/subscribe",
+        entity_id: entity,
+      });
+    } catch (e) {
+      this._itemSubscriptionPending = false;
+      this._itemSubscriptionFailedEntity = entity;
+      this._itemSubscriptionFailedConnection = connection;
+      console.warn("shopping-card: todo item subscription unavailable; using state updates", e);
+      return;
+    }
+
+    Promise.resolve(subscription).then((unsubscribe) => {
+      if (
+        generation !== this._itemSubscriptionGeneration ||
+        !this.isConnected ||
+        this._config?.entity !== entity ||
+        this._hass?.connection !== connection
+      ) {
+        if (typeof unsubscribe === "function") unsubscribe();
+        return;
+      }
+      this._itemSubscriptionPending = false;
+      this._itemSubscriptionActive = true;
+      this._unsubscribeItems = typeof unsubscribe === "function" ? unsubscribe : null;
+      this._fetchRequestId += 1;
+    }).catch((e) => {
+      if (generation !== this._itemSubscriptionGeneration) return;
+      this._itemSubscriptionPending = false;
+      this._itemSubscriptionEntity = null;
+      this._itemSubscriptionConnection = null;
+      this._itemSubscriptionFailedEntity = entity;
+      this._itemSubscriptionFailedConnection = connection;
+      console.warn("shopping-card: todo item subscription unavailable; using state updates", e);
+    });
   }
 
   // ---------- preferences (per-entity, local to the browser) ----------
