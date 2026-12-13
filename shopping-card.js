@@ -32,6 +32,21 @@ const SORT_OPTIONS = [
 
 const CURRENCY_TOKEN = "[€$£¥]|Kč|CZK|EUR|USD";
 
+function readStorageMap(storageKey) {
+  const values = Object.create(null);
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return values;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return values;
+    for (const [key, value] of Object.entries(parsed)) values[key] = value;
+  } catch (e) {
+    // ignore malformed/unavailable storage
+  }
+  return values;
+}
+
+
 // Small starter dictionary mapping common grocery item names to a category,
 // used as a fallback suggestion before anything has been learned yet.
 // Keys are lowercased; English and Slovak names are both included.
@@ -188,7 +203,7 @@ class ShoppingCard extends HTMLElement {
     this._listenersBound = false;
     this._toast = null;
     this._pendingUndo = null;
-    this._frequency = {};
+    this._frequency = Object.create(null);
     this._fetchRequestId = 0;
     this._loadError = null;
     this._unsubscribeItems = null;
@@ -460,13 +475,7 @@ class ShoppingCard extends HTMLElement {
   // ---------- category learning & price history (per-entity, local) ----------
 
   _loadLearned() {
-    this._learned = {};
-    try {
-      const raw = localStorage.getItem(`shopping-card-learned-${this._config.entity}`);
-      if (raw) this._learned = JSON.parse(raw);
-    } catch (e) {
-      // ignore malformed/unavailable storage
-    }
+    this._learned = readStorageMap(`shopping-card-learned-${this._config.entity}`);
   }
 
   _saveLearned() {
@@ -488,17 +497,15 @@ class ShoppingCard extends HTMLElement {
   _suggestCategory(name) {
     const key = (name || "").trim().toLowerCase();
     if (!key) return "";
-    return this._learned[key] || CATEGORY_DICTIONARY[key] || "";
+    const learned = this._learned[key];
+    if (typeof learned === "string" && learned) return learned;
+    if (!Object.prototype.hasOwnProperty.call(CATEGORY_DICTIONARY, key)) return "";
+    const suggested = CATEGORY_DICTIONARY[key];
+    return typeof suggested === "string" ? suggested : "";
   }
 
   _loadPriceHistory() {
-    this._priceHistory = {};
-    try {
-      const raw = localStorage.getItem(`shopping-card-price-history-${this._config.entity}`);
-      if (raw) this._priceHistory = JSON.parse(raw);
-    } catch (e) {
-      // ignore malformed/unavailable storage
-    }
+    this._priceHistory = readStorageMap(`shopping-card-price-history-${this._config.entity}`);
   }
 
   _savePriceHistory() {
@@ -524,20 +531,15 @@ class ShoppingCard extends HTMLElement {
 
   _suggestPrice(name) {
     const key = (name || "").trim().toLowerCase();
-    if (!key) return null;
-    return this._priceHistory[key] ?? null;
+    if (!key || !Object.prototype.hasOwnProperty.call(this._priceHistory, key)) return null;
+    const price = this._priceHistory[key];
+    return typeof price === "number" && Number.isFinite(price) ? price : null;
   }
 
   // ---------- frequent items (per-entity, local) ----------
 
   _loadFrequency() {
-    this._frequency = {};
-    try {
-      const raw = localStorage.getItem(`shopping-card-freq-${this._config.entity}`);
-      if (raw) this._frequency = JSON.parse(raw);
-    } catch (e) {
-      // ignore malformed/unavailable storage
-    }
+    this._frequency = readStorageMap(`shopping-card-freq-${this._config.entity}`);
   }
 
   _saveFrequency() {
