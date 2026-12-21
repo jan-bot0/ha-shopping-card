@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- An item's own currency token (e.g. "Milk 2 USD") is now kept when parsing: it is shown with that
+  currency, preserved when the item is edited and re-saved, and totals/subtotals are listed per
+  currency instead of adding different currencies together. (#21)
+
 ## v0.5.0
 
 ### Added

@@ -128,6 +128,7 @@ function parseItemText(rawSummary) {
   let name = rawSummary || "";
   let category = null;
   let price = null;
+  let currency = null;
   let qty = 1;
 
   // Require at least one non-digit character, so a part/model/room number like
@@ -162,12 +163,16 @@ function parseItemText(rawSummary) {
   if (priceMatch) {
     const numStr = priceMatch[2] ?? priceMatch[3];
     const parsed = parseFloat(numStr.replace(",", "."));
-    if (!Number.isNaN(parsed)) price = parsed;
+    if (!Number.isNaN(parsed)) {
+      price = parsed;
+      // Keep the token as written so it isn't silently rewritten to the card's currency.
+      currency = priceMatch[1] ?? priceMatch[4];
+    }
     name = name.slice(0, priceMatch.index) + name.slice(priceMatch.index + priceMatch[0].length);
   }
 
   name = name.replace(/\s{2,}/g, " ").trim();
-  return { name, category, price, qty };
+  return { name, category, price, currency, qty };
 }
 
 function buildItemText(name, category, price, currency, qty) {
@@ -186,6 +191,18 @@ function buildItemText(name, category, price, currency, qty) {
 
 function formatPrice(value, currency) {
   return `${Number(value).toFixed(2)}${currency || "€"}`;
+}
+
+// Sum line totals per currency (an item's own currency, else the card default) and
+// format them; different currencies are listed side by side, never added together.
+function formatTotals(items, defaultCurrency) {
+  const sums = new Map();
+  for (const it of items) {
+    if (it.lineTotal === null) continue;
+    const cur = it.currency || defaultCurrency || "€";
+    sums.set(cur, (sums.get(cur) || 0) + it.lineTotal);
+  }
+  return [...sums].filter(([, v]) => v > 0).map(([cur, v]) => formatPrice(v, cur)).join(" + ");
 }
 
 class ShoppingCard extends HTMLElement {
@@ -650,7 +667,10 @@ class ShoppingCard extends HTMLElement {
   }
 
   async _renameItem(uid, name, category, price, description, qty) {
-    const text = buildItemText(name, category, price, this._config.currency, qty);
+    // Keep the item's own currency token (e.g. USD) rather than the card default.
+    const existing = this._items.find((it) => it.uid === uid);
+    const currency = (existing && parseItemText(existing.summary).currency) || this._config.currency;
+    const text = buildItemText(name, category, price, currency, qty);
     if (!text) return;
     const data = { item: uid, rename: text };
     if (this._supportsFeature(TODO_FEATURES.SET_DESCRIPTION)) {
@@ -986,12 +1006,11 @@ class ShoppingCard extends HTMLElement {
     const total = allItems.length;
     const completedCount = allItems.filter((it) => it.status === "completed").length;
     const progressPct = total ? Math.round((completedCount / total) * 100) : 0;
-    const estimatedTotal = allItems
-      .filter((it) => it.lineTotal !== null)
-      .reduce((sum, it) => sum + it.lineTotal, 0);
-    const cartTotal = allItems
-      .filter((it) => it.status === "completed" && it.lineTotal !== null)
-      .reduce((sum, it) => sum + it.lineTotal, 0);
+    const estimatedTotal = formatTotals(allItems, this._config.currency);
+    const cartTotal = formatTotals(
+      allItems.filter((it) => it.status === "completed"),
+      this._config.currency
+    );
 
     const processed = this._processedItems();
     const groups = this._groupItems(processed);
@@ -1014,16 +1033,16 @@ class ShoppingCard extends HTMLElement {
           <div class="title-row">
             <span class="title">${escapeHtml(this._config.title)}</span>
             ${
-              this._config.show_prices && (estimatedTotal > 0 || cartTotal > 0)
+              this._config.show_prices && (estimatedTotal || cartTotal)
                 ? `<div class="totals">
                     ${
-                      estimatedTotal > 0
-                        ? `<span class="total-chip estimate" title="Estimated total (all items)">${escapeHtml(formatPrice(estimatedTotal, this._config.currency))}</span>`
+                      estimatedTotal
+                        ? `<span class="total-chip estimate" title="Estimated total (all items)">${escapeHtml(estimatedTotal)}</span>`
                         : ""
                     }
                     ${
-                      cartTotal > 0
-                        ? `<span class="total-chip cart" title="Cart total (checked off)"><ha-icon icon="mdi:cart-outline"></ha-icon>${escapeHtml(formatPrice(cartTotal, this._config.currency))}</span>`
+                      cartTotal
+                        ? `<span class="total-chip cart" title="Cart total (checked off)"><ha-icon icon="mdi:cart-outline"></ha-icon>${escapeHtml(cartTotal)}</span>`
                         : ""
                     }
                    </div>`
@@ -1130,9 +1149,10 @@ class ShoppingCard extends HTMLElement {
     const isCollapsed = group.category !== null && this._collapsed.has(group.category);
     const label = group.category || "Uncategorized";
     const color = categoryColor(group.category);
-    const subtotal = group.items
-      .filter((it) => it.status !== "completed" && it.lineTotal !== null)
-      .reduce((sum, it) => sum + it.lineTotal, 0);
+    const subtotal = formatTotals(
+      group.items.filter((it) => it.status !== "completed"),
+      this._config.currency
+    );
 
     const headerHtml =
       this._config.group_by_category
@@ -1141,8 +1161,8 @@ class ShoppingCard extends HTMLElement {
             <span class="group-name" style="color:${color.fg}">${escapeHtml(label)}</span>
             <span class="group-count">${group.items.length}</span>
             ${
-              this._config.show_prices && subtotal > 0
-                ? `<span class="group-subtotal">${escapeHtml(formatPrice(subtotal, this._config.currency))}</span>`
+              this._config.show_prices && subtotal
+                ? `<span class="group-subtotal">${escapeHtml(subtotal)}</span>`
                 : ""
             }
            </div>`
@@ -1164,7 +1184,7 @@ class ShoppingCard extends HTMLElement {
     const shoppingMode = this._shoppingMode;
     const priceTitle =
       item.price !== null && item.qty > 1
-        ? `${formatPrice(item.price, this._config.currency)} × ${item.qty}`
+        ? `${formatPrice(item.price, item.currency || this._config.currency)} × ${item.qty}`
         : "";
     return `<div
       class="item ${item.completed ? "completed" : ""}"
@@ -1189,7 +1209,7 @@ class ShoppingCard extends HTMLElement {
           }
           ${
             this._config.show_prices && item.lineTotal !== null
-              ? `<span class="price" title="${escapeHtml(priceTitle)}">${escapeHtml(formatPrice(item.lineTotal, this._config.currency))}</span>`
+              ? `<span class="price" title="${escapeHtml(priceTitle)}">${escapeHtml(formatPrice(item.lineTotal, item.currency || this._config.currency))}</span>`
               : ""
           }
         </div>
